@@ -51,19 +51,16 @@ pub fn set_menu_open(app: &AppHandle, open: bool) {
 }
 
 pub fn menu_is_open(app: &AppHandle) -> bool {
-    if app
+    let open = app
         .try_state::<MenubarState>()
-        .is_some_and(|s| s.menu_open.load(Ordering::Acquire))
-    {
-        return true;
-    }
+        .is_some_and(|s| s.menu_open.load(Ordering::Acquire));
     #[cfg(target_os = "macos")]
     {
-        crate::macos_widget::menu_is_tracking(app)
+        open || crate::macos_widget::menu_is_tracking(app)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        open
     }
 }
 
