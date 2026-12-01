@@ -79,7 +79,9 @@ fn fast_request_projection_only_writes_new_evidence_or_changed_results() {
     let mut h = Harness::new();
     rollout(&h, None);
     h.scan();
-    let root = h.source.resolve().unwrap().1;
+    // Match Scanner's canonical source path: SQLite NOFOLLOW rejects aliased
+    // parent directories, including macOS temporary paths under /var.
+    let (root_path, root) = h.source.resolve().unwrap();
     let db = diagnostics(&h);
     add(
         &db,
@@ -92,7 +94,7 @@ fn fast_request_projection_only_writes_new_evidence_or_changed_results() {
     };
     let cancel = AtomicBool::new(false);
     let cursor = Cursor::default();
-    let batch = cursor.read(&h.home, &cancel).unwrap().unwrap();
+    let batch = cursor.read(&root_path, &cancel).unwrap().unwrap();
     let accounting = accounting_dump(&h.db);
     let before = changes(&h.db);
     project(&h.db, &root, Some(&batch)).unwrap();
@@ -109,7 +111,7 @@ fn fast_request_projection_only_writes_new_evidence_or_changed_results() {
         THREAD,
         &diagnostic(THREAD, TURN, json!({"service_tier":"default"})),
     );
-    let batch = cursor.read(&h.home, &cancel).unwrap().unwrap();
+    let batch = cursor.read(&root_path, &cancel).unwrap().unwrap();
     let before = changes(&h.db);
     project(&h.db, &root, Some(&batch)).unwrap();
     assert_eq!(changes(&h.db) - before, 2); // Evidence gains a flag; conflict is set.
