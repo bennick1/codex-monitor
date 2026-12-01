@@ -40,6 +40,20 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
+it("pauses collapsed or hidden sidebar data work and refreshes enabled providers when shown", async () => {
+  const view = mount({ sidebarShowDeepseek: false }); await flush();
+  await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+  expect(api.account).not.toHaveBeenCalled(); expect(api.deepseek).not.toHaveBeenCalled();
+  await expand();
+  expect(api.account).toHaveBeenCalledOnce(); expect(api.deepseek).not.toHaveBeenCalled();
+  view.rerender(<Sidebar snapshot={quota} preferences={{ ...prefs, sidebarShowDeepseek: false }} theme="light" onPreferences={update} onRefresh={vi.fn()} notice={null} windowActive={false} />);
+  await flush();
+  await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+  expect(api.account).toHaveBeenCalledOnce(); expect(api.deepseek).not.toHaveBeenCalled();
+  view.rerender(<Sidebar snapshot={quota} preferences={{ ...prefs, sidebarShowDeepseek: false }} theme="light" onPreferences={update} onRefresh={vi.fn()} notice={null} windowActive />);
+  await flush(); expect(api.account).toHaveBeenCalledTimes(2);
+});
+
 it("defaults glass on, saves the switch independently and clears the native layer when disabled", async () => {
   function Harness() {
     const [value, save] = useState<WidgetPreferences>(prefs);
@@ -666,6 +680,23 @@ it("opens from native pointer presence without a WebView enter or click and coll
   expect(screen.getByRole("main").className).toContain("sidebar--rail");
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
   expect(screen.getByRole("button", { name: "展开侧边栏" })).toBeTruthy();
+});
+it("restores DOM handle and provider hover after native pointer monitoring becomes unavailable", async () => {
+  mount(); await flush();
+  const pointer = api.pointer.mock.calls[0][0];
+  act(() => pointer({ available: true, inside: true })); await flush();
+  expect(screen.getByRole("main").className).toContain("sidebar--rail");
+  const gear = screen.getByRole("button", { name: "侧边栏菜单" });
+  await nativeHover(gear, 1);
+  expect(gear.getAttribute("data-native-hover")).toBe("true");
+  act(() => pointer({ available: false, inside: false })); await flush();
+  expect(gear.getAttribute("data-native-hover")).toBe("false");
+  await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+  const handle = screen.getByRole("button", { name: "展开侧边栏" });
+  fireEvent.mouseEnter(handle, { screenX: 1919, screenY: 500 }); await flush();
+  expect(screen.getByRole("main").className).toContain("sidebar--rail");
+  hover("Codex 剩余 74%", 450); await flush();
+  expect(screen.getByRole("region", { name: "Codex 用量详情" })).toBeTruthy();
 });
 it("preserves menus and keyboard focus on native pointer exit and releases the listener", async () => {
   const unsubscribe = vi.fn(); api.pointer.mockResolvedValue(unsubscribe);

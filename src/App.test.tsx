@@ -7,7 +7,9 @@ import { tokenSnapshot, totals } from "./test/tokenFixtures";
 import type { WidgetPreferences } from "./types";
 
 const api = vi.hoisted(() => ({ get: vi.fn(), tokenListen: vi.fn(), desktopListen: vi.fn(), refreshTokens: vi.fn(), expand: vi.fn(), quota: vi.fn(), preferences: vi.fn(), save: vi.fn(), drag: vi.fn(), phase: vi.fn(), regions: vi.fn(), account: vi.fn(), deepseek: vi.fn(), sideListen: vi.fn(), autostart: vi.fn(), desktop: vi.fn(), platform: vi.fn(), panelResize: vi.fn(), panelHide: vi.fn(), menu: vi.fn() }));
+const visibility = vi.hoisted(() => ({ get: vi.fn(), listen: vi.fn() }));
 vi.mock("./lib/bridge", () => ({
+  getWidgetVisible: visibility.get, listenWidgetVisibility: visibility.listen,
   getDesktopPlatform: api.platform, resizeMenubarPanel: api.panelResize, hideMenubarPanel: api.panelHide, openOperationsMenu: api.menu,
   getTokenStatistics: api.get, listenTokenStatisticsUpdated: api.tokenListen, refreshTokenStatistics: api.refreshTokens,
   fetchSnapshots: api.quota, getPreferences: api.preferences, listenDesktopEvents: api.desktopListen,
@@ -30,6 +32,7 @@ function render(node: ReactElement) {
 }
 beforeEach(() => {
   vi.useFakeTimers(); vi.resetAllMocks();
+  visibility.get.mockResolvedValue(true); visibility.listen.mockResolvedValue(() => {});
   api.desktop.mockReturnValue(true); api.platform.mockResolvedValue("macos"); api.panelResize.mockResolvedValue(undefined); api.panelHide.mockResolvedValue(undefined); api.menu.mockResolvedValue(undefined);
   api.get.mockResolvedValue(tokenSnapshot()); api.tokenListen.mockResolvedValue(() => {}); api.desktopListen.mockResolvedValue(() => {});
   api.save.mockImplementation(async value => { api.preferences.mockResolvedValue(value); }); api.autostart.mockResolvedValue(false); api.phase.mockResolvedValue(undefined); api.account.mockRejectedValue(new Error("synthetic unavailable")); api.deepseek.mockResolvedValue({ status: "signed_out", balance: null, spent: null }); api.sideListen.mockResolvedValue(() => {});
@@ -435,6 +438,33 @@ it("retains an earlier confirmed save if a later save and its read fail", async 
 
 
 describe("menu bar application integration", () => {
+  it("suspends hidden menu-bar statistics and animations, then refreshes once when shown", async () => {
+    visibility.get.mockResolvedValue(false);
+    api.preferences.mockResolvedValue({ ...prefs, displayMode: "menubar" });
+    const view = render(<App />); await flush();
+    expect(view.container.dataset.windowActive).toBe("false");
+    expect(api.get).not.toHaveBeenCalled();
+    act(() => api.tokenListen.mock.calls[0][0]({ sourceId: "synthetic-source-a", generation: "8" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+    expect(api.get).not.toHaveBeenCalled();
+
+    act(() => visibility.listen.mock.calls[0][0](true)); await flush();
+    expect(view.container.dataset.windowActive).toBe("true");
+    expect(api.get).toHaveBeenCalledOnce();
+    expect(api.quota).toHaveBeenCalledExactlyOnceWith(false);
+    expect(screen.getByLabelText("本周: 1,200")).toBeTruthy();
+
+    act(() => visibility.listen.mock.calls[0][0](false));
+    act(() => api.tokenListen.mock.calls[0][0]({ sourceId: "synthetic-source-a", generation: "9" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10 * 60_000); });
+    expect(api.get).toHaveBeenCalledOnce();
+    expect(view.container.dataset.windowActive).toBe("false");
+    act(() => visibility.listen.mock.calls[0][0](true)); await flush();
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.quota).toHaveBeenCalledTimes(2);
+    expect(api.refreshTokens).not.toHaveBeenCalled();
+  });
+
   it("shows the complete expanded card and bypasses floating drag, hover and expansion preferences", async () => {
     api.preferences.mockResolvedValue({ ...prefs, displayMode: "menubar", opacityPercent: 60, locked: true, stayExpanded: true });
     const view = render(<App />); await flush();

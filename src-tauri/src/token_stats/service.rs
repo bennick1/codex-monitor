@@ -13,6 +13,24 @@ use std::{
     time::Duration,
 };
 
+const FOREGROUND_INTERVAL: Duration = Duration::from_secs(15);
+// Keep collecting local evidence while hidden, including rotating Fast logs.
+// Opening the statistics view or requesting a refresh wakes the same worker.
+const BACKGROUND_INTERVAL: Duration = Duration::from_secs(60);
+
+fn scan_interval(foreground: bool, failures: u32) -> Duration {
+    let retry = if failures == 0 {
+        FOREGROUND_INTERVAL
+    } else {
+        Duration::from_secs((15u64.saturating_mul(1u64 << failures.min(5))).min(300))
+    };
+    if foreground {
+        retry
+    } else {
+        retry.max(BACKGROUND_INTERVAL)
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Notification {
@@ -77,6 +95,7 @@ struct Inner {
     trigger: Trigger,
     transactions: RwLock<()>,
     paused: AtomicBool,
+    foreground: AtomicBool,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -104,6 +123,7 @@ impl TokenStatisticsService {
             trigger: Trigger::default(),
             transactions: RwLock::new(()),
             paused: AtomicBool::new(false),
+            foreground: AtomicBool::new(false),
             worker: Mutex::new(None),
         });
         let service = Self {
@@ -178,15 +198,12 @@ impl TokenStatisticsService {
                     if let Some(notification) = notification {
                         notify(notification);
                     }
-                    let timeout = if failed {
+                    if failed {
                         failures = failures.saturating_add(1);
-                        Duration::from_secs(
-                            (15u64.saturating_mul(1u64 << failures.min(5))).min(300),
-                        )
                     } else {
                         failures = 0;
-                        Duration::from_secs(15)
-                    };
+                    }
+                    let timeout = scan_interval(inner.foreground.load(Ordering::Acquire), failures);
                     drop(transaction);
                     if !inner.trigger.wait(timeout) {
                         break;
@@ -245,6 +262,13 @@ impl TokenStatisticsService {
             queued: true,
             scanning: state.scanning,
             generation: state.generation.to_string(),
+        }
+    }
+
+    pub(crate) fn set_foreground(&self, foreground: bool) {
+        let previous = self.inner.foreground.swap(foreground, Ordering::AcqRel);
+        if foreground && !previous && !self.inner.trigger.stop.load(Ordering::Relaxed) {
+            self.inner.trigger.request();
         }
     }
 
@@ -385,6 +409,45 @@ pub fn refresh_token_statistics(
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn background_scan_cadence_keeps_collection_and_failure_backoff() {
+        assert_eq!(scan_interval(true, 0), Duration::from_secs(15));
+        assert_eq!(scan_interval(false, 0), Duration::from_secs(60));
+        assert_eq!(scan_interval(true, 1), Duration::from_secs(30));
+        assert_eq!(scan_interval(false, 1), Duration::from_secs(60));
+        for foreground in [false, true] {
+            assert_eq!(scan_interval(foreground, 3), Duration::from_secs(120));
+            assert_eq!(scan_interval(foreground, 32), Duration::from_secs(300));
+        }
+    }
+
+    #[test]
+    fn opening_and_manual_refresh_wake_the_background_worker_without_duplicate_workers() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let service = TokenStatisticsService::start_source(
+            None,
+            Err("fixtureUnavailable".into()),
+            move |event| {
+                let _ = send.send(event);
+            },
+        );
+        // Startup still scans immediately, even before any window becomes visible.
+        receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        service.set_foreground(false);
+        assert!(receive.recv_timeout(Duration::from_millis(30)).is_err());
+        service.set_foreground(true);
+        receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        service.set_foreground(true);
+        assert!(receive.recv_timeout(Duration::from_millis(30)).is_err());
+        service.set_foreground(false);
+        service.refresh();
+        receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        service.stop();
+        service.set_foreground(true);
+        assert!(service.inner.worker.lock().unwrap().is_none());
+        assert!(service.inner.trigger.stop.load(Ordering::Relaxed));
+    }
     #[test]
     fn pause_waits_for_transaction_and_failure_can_resume() {
         let service =

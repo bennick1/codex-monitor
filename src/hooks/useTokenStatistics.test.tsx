@@ -24,9 +24,9 @@ afterEach(() => { cleanup(); vi.useRealTimers(); });
 describe("stable token lifecycle", () => {
   it("registers once before initial query; repeated hover never scans or adds listeners", async () => {
     const hook = renderHook(({ open }) => useTokenStatistics(open), { initialProps: { open: false } });
-    await flush(); expect(api.get).toHaveBeenCalledTimes(1);
-    expect(api.listen.mock.invocationCallOrder[0]).toBeLessThan(api.get.mock.invocationCallOrder[0]);
+    await flush(); expect(api.get).not.toHaveBeenCalled();
     for (let i = 0; i < 4; i++) { hook.rerender({ open: true }); await flush(); hook.rerender({ open: false }); }
+    expect(api.listen.mock.invocationCallOrder[0]).toBeLessThan(api.get.mock.invocationCallOrder[0]);
     expect(api.listen).toHaveBeenCalledTimes(1); expect(events.size).toBe(1); expect(api.refresh).not.toHaveBeenCalled();
     hook.unmount(); expect(events.size).toBe(0); expect(vi.getTimerCount()).toBe(0);
   });
@@ -79,6 +79,21 @@ describe("stable token lifecycle", () => {
     await tick(60_000); expect(hook.result.current.snapshot?.thisMonth?.totalTokens).toBe("14"); expect(api.get).toHaveBeenCalledTimes(2);
     hook.rerender({ open: false }); emit(); await tick(180_000); expect(api.get).toHaveBeenCalledTimes(2);
     hook.rerender({ open: true }); await flush(); expect(api.get).toHaveBeenCalledTimes(3);
+  });
+  it("does not query on hidden quota changes or start a trailing read after closing", async () => {
+    const quota = { provider: "codex" as const, displayName: "CODEX", plan: null, shortWindow: null, resetCredits: null, status: "ok" as const, message: null, updatedAt: new Date().toISOString(), weeklyWindow: { resetsAt: new Date(Date.now() + 60_000).toISOString(), windowSeconds: 604800, remainingPercent: 50 } };
+    const hook = renderHook(({ open, value }) => useTokenStatistics(open, value), { initialProps: { open: false, value: quota } });
+    await flush();
+    const next = { ...quota, weeklyWindow: { ...quota.weeklyWindow, resetsAt: new Date(Date.now() + 120_000).toISOString() } };
+    hook.rerender({ open: false, value: next }); emit();
+    await tick(500); expect(api.get).not.toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
+    const pending = deferred<TokenStatisticsSnapshot>(); api.get.mockReturnValueOnce(pending.promise);
+    hook.rerender({ open: true, value: next }); await flush(); expect(api.get).toHaveBeenCalledOnce();
+    emit(); hook.rerender({ open: false, value: next }); emit();
+    await act(async () => pending.resolve(tokenSnapshot()));
+    await tick(180_000); expect(api.get).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0);
+    hook.rerender({ open: true, value: next }); await flush();
+    expect(api.get).toHaveBeenCalledTimes(2); expect(api.get).toHaveBeenLastCalledWith(null);
   });
   it("survives StrictMode repeated mount and ignores responses after disposal", async () => {
     const hook = renderHook(() => useTokenStatistics(true), { wrapper: StrictMode }); await flush();

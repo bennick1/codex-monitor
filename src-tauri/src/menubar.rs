@@ -353,6 +353,7 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
     let was_visible = window.is_visible().unwrap_or(false);
     window.show().map_err(|_| "panel unavailable")?;
     window.set_focus().map_err(|_| "panel focus unavailable")?;
+    crate::window_activity::sync(app);
     if !was_visible {
         let _ = window.emit("menubar-opened", ());
     }
@@ -408,6 +409,7 @@ pub fn hide_menubar_panel(app: AppHandle) -> Result<(), String> {
             .get_webview_window("widget")
             .ok_or("widget unavailable")?;
         window.hide().map_err(|_| "could not close panel")?;
+        crate::window_activity::sync(&app);
         if !window.is_visible().unwrap_or(true) {
             debug_note("panel hidden");
         }

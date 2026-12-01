@@ -29,6 +29,18 @@ function enqueueWidgetTransition<T>(operation: () => Promise<T>): Promise<T> {
 
 export const isTauri = () => "__TAURI_INTERNALS__" in window;
 
+export async function getWidgetVisible(): Promise<boolean> {
+  if (!isTauri()) return document.visibilityState !== "hidden";
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<boolean>("get_widget_visible");
+}
+
+export async function listenWidgetVisibility(handler: (visible: boolean) => void): Promise<() => void> {
+  if (!isTauri()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<boolean>("widget-visibility-changed", event => handler(event.payload));
+}
+
 export async function getDesktopPlatform(): Promise<"macos" | "windows" | "other"> {
   if (!isTauri()) return "other";
   const { invoke } = await import("@tauri-apps/api/core");
@@ -135,6 +147,7 @@ export async function listenSidebarDismiss(handler: () => void): Promise<() => v
 }
 
 export interface SidebarPointer {
+  available?: boolean;
   inside: boolean;
   position?: { x: number; y: number; width: number; height: number; movement: number };
 }

@@ -14,13 +14,14 @@ export function useTokenStatistics(expanded: boolean, quota?: ProviderSnapshot) 
     controller.setQuotaWindow(reset && seconds ? { resetsAt: reset, windowSeconds: seconds } : null);
   }, [controller, reset, seconds]);
   useEffect(() => {
+    if (!expanded) return;
     const deadlines = [Date.parse(quota?.weeklyWindow?.resetsAt ?? "")];
     if (quota?.status === "stale") deadlines.push(Date.parse(quota.updatedAt) + 30 * 60_000 + 1);
     const next = Math.min(...deadlines.filter((time) => time > Date.now()));
     if (!Number.isFinite(next)) return;
     const timer = setTimeout(() => setNow(Date.now()), Math.min(next - Date.now(), 2147483647));
     return () => clearTimeout(timer);
-  }, [quota, now]);
+  }, [quota, now, expanded]);
   useEffect(() => controller.start(setView), [controller]);
   useEffect(() => controller.setExpanded(expanded), [controller, expanded]);
   return { ...view, refresh: controller.refresh };

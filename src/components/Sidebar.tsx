@@ -39,9 +39,9 @@ function Chart({ label, days, money = false, locale = "zh-CN", currency = "CNY" 
   </div></figure>;
 }
 
-export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh, notice, menubarAvailable = false }: {
+export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh, notice, menubarAvailable = false, windowActive = true }: {
   snapshot: ProviderSnapshot; preferences: WidgetPreferences; theme: WidgetTheme;
-  onPreferences: (value: WidgetPreferences) => void; onRefresh: () => void; notice: string | null; menubarAvailable?: boolean;
+  onPreferences: (value: WidgetPreferences) => void; onRefresh: () => void; notice: string | null; menubarAvailable?: boolean; windowActive?: boolean;
 }) {
   const { state: updater } = useUpdater();
   const zh = preferences.language === "zh-CN";
@@ -52,6 +52,10 @@ export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh
   const nextSide = side === "right" ? "left" : side === "left" ? "top" : "right";
   const dockHeight = providerCount === 2 ? 180 : providerCount === 1 ? 98 : 60;
   const [phase, setPhase] = useState<SidebarPhase>(preferences.stayExpanded ? "rail" : "handle");
+  const dataVisible = windowActive && phase !== "handle";
+  const dataVisibleRef = useRef(dataVisible); dataVisibleRef.current = dataVisible;
+  const dataProviders = useRef({ codex: showCodex, deepseek: showDeepseek });
+  dataProviders.current = { codex: showCodex, deepseek: showDeepseek };
   const [panelPhase, setPanelPhase] = useState<"detail" | "menu" | null>(null);
   const [provider, setProvider] = useState<"codex" | "deepseek">("codex");
   const [account, setAccount] = useState<AccountUsage | null>(null);
@@ -95,7 +99,7 @@ export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh
   const synchronizeViewport = useRef<() => void>(() => {});
   const pointerPosition = useRef<{ x: number; y: number } | null>(null);
   const resizePointer = useRef<{ x: number; y: number } | null>(null);
-  const glassStatus = useSidebarGlass(root, { theme, enabled: preferences.sidebarGlassEnabled !== false, side, dockHeight, surfaceOpacity: opacity }, `${phase}:${panelPhase}:${provider}:${layoutRevision}:${scale}`);
+  const glassStatus = useSidebarGlass(root, { theme, enabled: preferences.sidebarGlassEnabled !== false, side, dockHeight, surfaceOpacity: opacity }, `${phase}:${panelPhase}:${provider}:${layoutRevision}:${scale}`, windowActive);
   const words = (cn: string, en: string) => zh ? cn : en;
   const cancelCollapse = useCallback(() => { if (timer.current !== null) window.clearTimeout(timer.current); timer.current = null; }, []);
   const cancelDetailCollapse = useCallback(() => { if (detailTimer.current !== null) window.clearTimeout(detailTimer.current); detailTimer.current = null; }, []);
@@ -289,6 +293,20 @@ export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh
     if (id === "codex" || id === "deepseek") showDetail(id);
   }, [showDetail, trackDetailHover]);
   const trackNativePointer = useCallback((value: SidebarPointer) => {
+    if (value.available === false) {
+      // If native monitoring is unavailable, hand hover ownership back to
+      // the existing DOM handlers instead of leaving them permanently gated.
+      nativeTracking.current = false;
+      nativePointer.current = null;
+      nativeMovement.current = null;
+      resizeNativeMovement.current = null;
+      pointerPosition.current = null;
+      resizePointer.current = null;
+      inside.current = false;
+      resolveNativeHover({ inside: false });
+      scheduleCollapse();
+      return;
+    }
     nativeTracking.current = true;
     nativePointer.current = value;
     const position = value.position;
@@ -321,11 +339,12 @@ export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh
     if (nativePointer.current) trackNativePointer(nativePointer.current);
   }, [layoutRevision, trackNativePointer]);
   const refreshData = useCallback(async function refresh() {
+    if (!dataVisibleRef.current) return;
     if (refreshPending.current) { refreshAgain.current = true; return; }
     refreshPending.current = true;
     await Promise.all([
-      getAccountUsage().then(value => { setAccount(value); setAccountStatus("ok"); }).catch(() => setAccountStatus("unavailable")),
-      getDeepSeekUsage().then(setDeepseek).catch(() => setDeepseek(value => ({ ...value, status: value.updatedAt ? "stale" : "unavailable" }))),
+      dataProviders.current.codex ? getAccountUsage().then(value => { setAccount(value); setAccountStatus("ok"); }).catch(() => setAccountStatus("unavailable")) : undefined,
+      dataProviders.current.deepseek ? getDeepSeekUsage().then(setDeepseek).catch(() => setDeepseek(value => ({ ...value, status: value.updatedAt ? "stale" : "unavailable" }))) : undefined,
     ]);
     refreshPending.current = false;
     if (refreshAgain.current) { refreshAgain.current = false; void refresh(); }
@@ -369,7 +388,6 @@ export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh
     return () => { stopped = true; window.removeEventListener("resize", syncViewport); };
   }, [preferences.sidebarSide, preferences.sidebarScale, zh]);
   useEffect(() => {
-    void refreshData();
     let stopped = false; const cleanups: (() => void)[] = [];
     for (const promise of [listenSidebarRecovery(() => {
       reportedRegions.current = "";
@@ -378,14 +396,26 @@ export function Sidebar({ snapshot, preferences, theme, onPreferences, onRefresh
     }), listenSidebarDismiss(dismissMenu), listenSidebarPointer(trackNativePointer), listenDeepSeekReady(() => void refreshData())]) {
       void promise.then(fn => { if (stopped) fn(); else cleanups.push(fn); }).catch(() => setError(zh ? "事件监听失败，请重新打开应用。" : "Event listener failed. Reopen the app."));
     }
-    const refreshTimer = window.setInterval(() => void refreshData(), 300_000);
-    const clockTimer = window.setInterval(() => setNow(new Date()), 30_000);
     const blur = () => { focused.current = false; if (phaseRef.current === "menu") dismissMenu(); else { scheduleDetailCollapse(); scheduleCollapse(); } };
     const keyboard = () => { keyboardInput.current = true; };
     window.addEventListener("keydown", keyboard, true);
     window.addEventListener("blur", blur);
-    return () => { stopped = true; cleanups.forEach(fn => fn()); cancelCollapse(); window.clearInterval(refreshTimer); window.clearInterval(clockTimer); window.removeEventListener("blur", blur); window.removeEventListener("keydown", keyboard, true); };
+    return () => { stopped = true; cleanups.forEach(fn => fn()); cancelCollapse(); window.removeEventListener("blur", blur); window.removeEventListener("keydown", keyboard, true); };
   }, [refreshData, changePhase, dismissMenu, trackNativePointer, cancelCollapse, scheduleCollapse, scheduleDetailCollapse, zh]);
+  useEffect(() => {
+    // The collapsed handle shows no account data. Open from the last snapshot
+    // and refresh immediately, then keep the existing cadence while visible.
+    if (!dataVisible) return;
+    void refreshData();
+    const timer = window.setInterval(() => void refreshData(), 300_000);
+    return () => window.clearInterval(timer);
+  }, [dataVisible, refreshData, showCodex, showDeepseek]);
+  useEffect(() => {
+    if (!windowActive || phase !== "detail") return;
+    setNow(new Date());
+    const timer = window.setInterval(() => setNow(new Date()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [windowActive, phase]);
   useEffect(() => {
     if (preferences.stayExpanded && phaseRef.current === "handle") changePhase("rail");
     if (!preferences.stayExpanded) scheduleCollapse();

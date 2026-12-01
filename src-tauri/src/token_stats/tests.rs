@@ -147,6 +147,48 @@ fn modern_replay_scan_restart_archive_delete_and_reimport_are_idempotent() {
 }
 
 #[test]
+fn idle_scans_only_update_file_availability_when_it_changes() {
+    let mut h = Harness::new();
+    write(&h.log(), &[meta("main"), modern("main", "r1", 120, 120)]);
+    h.scan();
+    h.db.execute_batch(
+        "CREATE TEMP TABLE file_updates(id TEXT);
+         CREATE TEMP TRIGGER record_file_update AFTER UPDATE ON main.source_files
+         BEGIN INSERT INTO file_updates VALUES(new.id); END;",
+    )
+    .unwrap();
+    let updates = |db: &rusqlite::Connection| {
+        db.query_row("SELECT count(*) FROM file_updates", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    h.scan();
+    assert_eq!(updates(&h.db), 0);
+
+    // A previously missing source becoming readable still restores its state.
+    h.db.execute("UPDATE source_files SET availability='missing'", [])
+        .unwrap();
+    h.db.execute("DELETE FROM file_updates", []).unwrap();
+    h.scan();
+    assert_eq!(updates(&h.db), 1);
+    assert_eq!(h.total(), "120");
+    assert_eq!(h.snapshot().coverage.retained_missing_files, 0);
+    h.db.execute("DELETE FROM file_updates", []).unwrap();
+    h.scan();
+    assert_eq!(updates(&h.db), 0);
+
+    fs::remove_file(h.log()).unwrap();
+    h.scan();
+    assert_eq!(updates(&h.db), 1);
+    assert_eq!(h.total(), "120");
+    assert_eq!(h.snapshot().coverage.retained_missing_files, 1);
+    h.db.execute("DELETE FROM file_updates", []).unwrap();
+    h.scan();
+    assert_eq!(updates(&h.db), 0);
+}
+
+#[test]
 fn legacy_differences_repeated_metadata_and_rollbacks() {
     let mut h = Harness::new();
     write(
@@ -441,6 +483,36 @@ fn same_thread_legacy_fork_does_not_select_latest_mtime() {
     h.scan();
     assert_eq!(h.total(), "170");
     assert_eq!(h.snapshot().status, "partial");
+}
+
+#[test]
+fn source_locator_skips_unchanged_writes_and_still_switches_roots() {
+    let h = Harness::new();
+    let changes = |db: &rusqlite::Connection| {
+        db.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = changes(&h.db);
+    assert_eq!(
+        store::source(&h.db, "synthetic-locator", Some("first-root")).unwrap(),
+        Some("first-root".into())
+    );
+    assert_eq!(changes(&h.db) - before, 2);
+    let before = changes(&h.db);
+    store::source(&h.db, "synthetic-locator", Some("first-root")).unwrap();
+    assert_eq!(changes(&h.db), before);
+
+    store::source(&h.db, "other-locator", Some("second-root")).unwrap();
+    let before = changes(&h.db);
+    store::source(&h.db, "synthetic-locator", Some("second-root")).unwrap();
+    assert_eq!(changes(&h.db) - before, 1);
+    assert_eq!(
+        store::source(&h.db, "synthetic-locator", None).unwrap(),
+        Some("second-root".into())
+    );
+    let before = changes(&h.db);
+    store::source(&h.db, "synthetic-locator", Some("second-root")).unwrap();
+    assert_eq!(changes(&h.db), before);
 }
 
 #[test]
