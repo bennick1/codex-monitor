@@ -49,3 +49,9 @@
 重点记录活动监视器的 Energy Impact、CPU、Idle Wake Ups、磁盘/网络活动和 Preventing Sleep。12 hr Power 是历史平均值，不能用来判断刚换版本后的瞬时改善。当前未给出实测耗电百分比，也未以电池菜单提示消失作为唯一完成标准。
 
 参考 Apple 官方文档：[窗口可见性与后台工作](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/WorkWhenVisible.html)、[减少计时器](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/power_efficiency_guidelines_osx/Timers.html)、[活动监视器能耗指标](https://support.apple.com/guide/activity-monitor/view-energy-consumption-actmntr43697/mac)。
+
+## 2026-12-02 维护者验收记录
+
+维护者确认候选安装包 `1.4.0-energy-6287f41-universal` 实机测试通过，耗电有改善，并授权合并及正式发布下一补丁版本 1.4.1。候选源码为 `6287f41341e612762a7c66655e1747cc3b1d5a6f`，[CI #80](https://github.com/bennick1/codex-monitor/actions/runs/46564218121) 完成：前端 452 项、macOS Rust 249 项、Windows Rust 227 项通过，两平台各有 2 项按设计 ignored；两平台 Clippy、编译及打包通过。
+
+本次确认是维护者定性实测反馈，未提供量化耗电数据或逐场景记录；不据此宣称固定节电比例，也不声称 Windows 实机能耗、Intel 实机或全部多屏、睡眠场景已经复测。
