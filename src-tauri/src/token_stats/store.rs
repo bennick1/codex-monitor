@@ -166,7 +166,7 @@ pub fn source(
             "INSERT OR IGNORE INTO source_roots VALUES(?1,?2)",
             params![root, json(&RootState::default())?],
         )?;
-        connection.execute("INSERT INTO root_locators VALUES(?1,?2) ON CONFLICT(locator) DO UPDATE SET root=excluded.root", params![locator,root])?;
+        connection.execute("INSERT INTO root_locators VALUES(?1,?2) ON CONFLICT(locator) DO UPDATE SET root=excluded.root WHERE root_locators.root!=excluded.root", params![locator,root])?;
         return Ok(Some(root.into()));
     }
     Ok(connection

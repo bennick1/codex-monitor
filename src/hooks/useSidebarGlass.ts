@@ -2,13 +2,13 @@ import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { listenSidebarGlassInvalidated, syncSidebarGlass } from "../lib/bridge";
 import { createSidebarGlassQueue, sampleSidebarGlass, type SidebarGlassOptions, type SidebarGlassStatus } from "../lib/sidebarGlass";
 
-export function useSidebarGlass(root: RefObject<HTMLElement | null>, options: SidebarGlassOptions, revision: string): SidebarGlassStatus {
+export function useSidebarGlass(root: RefObject<HTMLElement | null>, options: SidebarGlassOptions, revision: string, active = true): SidebarGlassStatus {
   const [status, setStatus] = useState<SidebarGlassStatus>("unsupported");
   const latest = useRef(options); latest.current = options;
   const refresh = useRef<() => void>(() => {});
   useLayoutEffect(() => {
     const element = root.current;
-    if (!element) return;
+    if (!element || !active) return;
     let stopped = false; let frame = 0; let force = false; let followup = false;
     const queue = createSidebarGlassQueue(syncSidebarGlass, setStatus);
     const sample = () => {
@@ -48,7 +48,7 @@ export function useSidebarGlass(root: RefObject<HTMLElement | null>, options: Si
       void unsubscribe.then(unlisten => unlisten());
       queue.dispose(sampleSidebarGlass(element, { ...latest.current, enabled: false }));
     };
-  }, [root]);
+  }, [root, active]);
   useLayoutEffect(() => { refresh.current(); }, [options.enabled, options.theme, options.side, options.dockHeight, options.surfaceOpacity, revision]);
   // System readability requirements still apply when the user disables blur.
   return status === "reducedTransparency" ? status : options.enabled ? status : "disabled";

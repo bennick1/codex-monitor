@@ -2,6 +2,7 @@ import { expandedHeightMode } from "./lib/widgetGeometry";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTokenStatistics } from "./hooks/useTokenStatistics";
 import { useUpdater } from "./hooks/useUpdater";
+import { useWindowActivity } from "./hooks/useWindowActivity";
 import { openUpdateWindow } from "./lib/updater";
 import { Sidebar } from "./components/Sidebar";
 import { QuotaCard, QuotaOrb } from "./components/QuotaCard";
@@ -28,6 +29,7 @@ const INITIAL_SNAPSHOT: ProviderSnapshot = {
 };
 
 export default function App() {
+  const windowActive = useWindowActivity();
   const { state: updater } = useUpdater();
   const [menubarAvailable, setMenubarAvailable] = useState(false);
   useEffect(() => { void getDesktopPlatform().then(value => setMenubarAvailable(value === "macos")).catch(() => {}); }, []);
@@ -73,7 +75,7 @@ export default function App() {
     ? snapshots.find((item) => item.provider === preferences.pinnedProvider) ?? snapshots[0] ?? INITIAL_SNAPSHOT
     : snapshots[activeIndex % Math.max(1, snapshots.length)] ?? INITIAL_SNAPSHOT;
   const menubar = preferences.displayMode === "menubar";
-  const tokens = useTokenStatistics(menubar || ((!preferences.displayMode || preferences.displayMode === "floating") && !compact), current);
+  const tokens = useTokenStatistics(windowActive && (menubar || ((!preferences.displayMode || preferences.displayMode === "floating") && !compact)), current);
   const previousPrimary = useRef(new Map<string, number>());
   const consumptionTimers = useRef(new Map<string, number>());
   const collapseTimer = useRef<number | null>(null);
@@ -168,8 +170,20 @@ export default function App() {
     }
   }, [acceptSnapshots]);
 
+  useLayoutEffect(() => {
+    const root = document.getElementById("root");
+    if (!root) return;
+    root.dataset.windowActive = String(windowActive);
+    return () => { delete root.dataset.windowActive; };
+  }, [windowActive]);
+
   useEffect(() => {
-    void refresh();
+    // This is a cached snapshot read; Rust still owns online refresh and reset
+    // deadlines while the card is hidden.
+    if (windowActive) void refresh();
+  }, [windowActive, refresh]);
+
+  useEffect(() => {
     const sequence = preferenceSaveSequence.current;
     void (async () => {
       const value = await getPreferences().catch(async () => {
@@ -223,10 +237,10 @@ export default function App() {
   // WebViews consume events and must not be a second request scheduler.
 
   useEffect(() => {
-    if (preferences.displayMode === "menubar" || hovered || preferences.pinnedProvider || snapshots.length < 2) return;
+    if (!windowActive || preferences.displayMode !== "floating" || hovered || preferences.pinnedProvider || snapshots.length < 2) return;
     const id = window.setInterval(() => setActiveIndex((value) => (value + 1) % snapshots.length), preferences.autoRotateSeconds * 1000);
     return () => window.clearInterval(id);
-  }, [hovered, preferences.autoRotateSeconds, preferences.pinnedProvider, preferences.displayMode, snapshots.length]);
+  }, [windowActive, hovered, preferences.autoRotateSeconds, preferences.pinnedProvider, preferences.displayMode, snapshots.length]);
 
   const primaryPercent = current?.shortWindow?.remainingPercent ?? current?.weeklyWindow?.remainingPercent ?? null;
   const tier = quotaTier(primaryPercent);
@@ -323,7 +337,7 @@ export default function App() {
   if (preferences.displayMode === "sidebar") {
     return <Sidebar snapshot={snapshots.find(value => value.provider === "codex") ?? INITIAL_SNAPSHOT}
       preferences={preferences} theme={theme} onPreferences={savePreferences} onRefresh={refreshAll}
-      notice={operationError} menubarAvailable={menubarAvailable} />;
+      notice={operationError} menubarAvailable={menubarAvailable} windowActive={windowActive} />;
   }
 
   if (compact && !menubar) {

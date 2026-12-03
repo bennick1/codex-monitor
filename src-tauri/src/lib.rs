@@ -17,6 +17,7 @@ mod sidebar_glass_macos;
 mod sidebar_glass_windows;
 mod token_stats;
 mod updater;
+mod window_activity;
 
 use std::{
     fs,
@@ -1074,6 +1075,21 @@ fn expand_widget(
         window
             .set_size(expanded_size)
             .map_err(|_| "failed to resize widget".to_string())?;
+        if let Ok(mut geometry) = state.geometry.lock() {
+            let saved = geometry.get_or_insert(WidgetGeometryState {
+                mode: WidgetMode::Expanded,
+                dock: DockState::default(),
+                collapsed_rect: current,
+                expanded_rect: None,
+                user_moved_expanded: false,
+            });
+            saved.mode = WidgetMode::Expanded;
+            saved.expanded_rect = Some(WidgetRect {
+                position: current.position,
+                size: expanded_size,
+            });
+        }
+        window_activity::sync_statistics(&app);
         return Ok(());
     };
     let threshold = logical_to_physical(SNAP_THRESHOLD_LOGICAL, scale_factor) as i32;
@@ -1113,7 +1129,9 @@ fn expand_widget(
         .map_err(|_| "failed to position widget".to_string())?;
     window
         .set_size(expanded_size)
-        .map_err(|_| "failed to resize widget".to_string())
+        .map_err(|_| "failed to resize widget".to_string())?;
+    window_activity::sync_statistics(&app);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1313,6 +1331,19 @@ fn collapse_widget(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
         window
             .set_size(collapsed_size)
             .map_err(|_| "failed to resize widget".to_string())?;
+        if let Ok(mut geometry) = state.geometry.lock() {
+            *geometry = Some(WidgetGeometryState {
+                mode: WidgetMode::Collapsed,
+                dock: DockState::default(),
+                collapsed_rect: WidgetRect {
+                    position: current.position,
+                    size: collapsed_size,
+                },
+                expanded_rect: None,
+                user_moved_expanded: false,
+            });
+        }
+        window_activity::sync_statistics(&app);
         return Ok(());
     };
     let threshold = logical_to_physical(SNAP_THRESHOLD_LOGICAL, scale_factor) as i32;
@@ -1357,7 +1388,9 @@ fn collapse_widget(app: AppHandle, state: State<'_, AppState>) -> Result<(), Str
         .map_err(|_| "failed to resize widget".to_string())?;
     window
         .set_position(next_position)
-        .map_err(|_| "failed to position widget".to_string())
+        .map_err(|_| "failed to position widget".to_string())?;
+    window_activity::sync_statistics(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1525,6 +1558,7 @@ fn set_preferences(
         return Err(error);
     }
     *preferences_lock(&state) = preferences.clone();
+    window_activity::sync(&app);
     if preferences.display_mode != "sidebar" || !preferences.sidebar_glass_enabled {
         sidebar_glass::clear_on_main(&app);
     }
@@ -1821,6 +1855,7 @@ fn show_widget(window: &tauri::WebviewWindow) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+    window_activity::sync(window.app_handle());
 }
 
 pub fn run() {
@@ -1850,6 +1885,7 @@ pub fn run() {
         ))
         .plugin(window_state)
         .setup(|app| {
+            app.manage(window_activity::WindowActivity::default());
             #[cfg(debug_assertions)]
             if app.config().identifier == "app.codexmonitor.sidebar.acceptance" {
                 let home = std::env::var_os("CODEX_HOME")
@@ -1979,6 +2015,7 @@ pub fn run() {
                 sidebar::recover(app.handle()).map_err(std::io::Error::other)?;
             }
             quota_service::start(app.handle());
+            window_activity::sync(app.handle());
             menubar::update_tray(app.handle(), &quota_service::cached(app.handle()));
             #[cfg(target_os = "windows")]
             sidebar_glass::watch_system_settings(app.handle());
@@ -2038,6 +2075,7 @@ pub fn run() {
                 menubar::resize_menubar_panel,
                 menubar::hide_menubar_panel,
                 menubar::get_desktop_platform,
+                window_activity::get_widget_visible,
                 operations_menu::open_operations_menu,
                 token_stats::service::get_token_statistics,
                 token_stats::service::refresh_token_statistics,
@@ -2094,16 +2132,11 @@ pub fn run() {
             }
         })
         .on_window_event(|window, event| {
-            if matches!(event, WindowEvent::Focused(true)) {
-                if let Some(service) = window
-                    .app_handle()
-                    .try_state::<token_stats::TokenStatisticsService>()
-                {
-                    service.refresh();
-                }
-            }
             if window.label() != "widget" {
                 return;
+            }
+            if matches!(event, WindowEvent::Focused(_) | WindowEvent::Resized(_)) {
+                window_activity::sync(window.app_handle());
             }
             if matches!(
                 event,
@@ -2133,6 +2166,7 @@ pub fn run() {
                     return;
                 }
                 let _ = window.hide();
+                window_activity::sync(window.app_handle());
                 #[cfg(target_os = "macos")]
                 macos_widget::save_visibility(window.app_handle());
             }
@@ -2154,6 +2188,7 @@ pub fn run() {
             if let Some(service) = app_handle.try_state::<token_stats::TokenStatisticsService>() {
                 service.refresh();
             }
+            window_activity::sync(app_handle);
             let handle = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = quota_service::refresh(&handle, true).await;
@@ -2163,7 +2198,7 @@ pub fn run() {
             quota_service::stop(app_handle);
             sidebar_glass::shutdown(app_handle);
             #[cfg(target_os = "macos")]
-            macos_widget::stop_pointer_monitors();
+            let _ = macos_widget::cleanup(app_handle);
             if let Some(service) = app_handle.try_state::<token_stats::TokenStatisticsService>() {
                 service.stop();
             }

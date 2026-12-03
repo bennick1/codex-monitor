@@ -2,7 +2,7 @@
 
 A lightweight, local-first desktop resource monitor for Codex. See your remaining quota, quota reset times, and token usage on this machine in a floating widget.
 
-当前已发布版本为 **v1.3.1**，下载见 [Codex Monitor v1.3.1](https://github.com/bennick1/codex-monitor/releases/tag/v1.3.1)，原版本状态见 [Fast 恢复验收报告](docs/fast-request-metadata-validation.md)。当前源码正在准备 **1.4.0 候选版本**，包括侧边栏、在线更新和 macOS 仅菜单栏模式，尚未正式发布。公开 v1.3.1 用户需要手动安装首个带 updater 的正式版本；此后后台仅检查，下载和安装分别由用户确认。普通 unsigned 构建未配置公钥时提供手动下载页。见 [1.4.0 发布说明](docs/releases/1.4.0.md)、[集中准备记录](docs/RELEASE-1.4.0-PREPARATION.md)与[发布流程](docs/RELEASE.md)。
+最新正式版本与安装包见 [Codex Monitor Releases](https://github.com/bennick1/codex-monitor/releases/latest)。源码版本不代表已正式发布；以 GitHub 已公开的 Release 为准。1.4.0 引入侧边栏、在线更新及 macOS 仅菜单栏模式；1.4.1 聚焦后台能耗优化。公开 v1.3.1 及更早的无 updater 版本须手动安装；支持在线更新的正式客户端后台仅检查，下载和安装分别由用户确认。见 [1.4.0 发布说明](docs/releases/1.4.0.md)、[1.4.1 发布说明](docs/releases/1.4.1.md)与[发布流程](docs/RELEASE.md)。
 
 
 ## Features
@@ -31,7 +31,7 @@ Mecha Light's three fixed Chinese Tab labels use approved-reference-derived imag
 - **剩余口径：** Pro 系列的侧边栏只显示每周额度，周数据缺失时显示 `—`；这是展示选择，未改变接口采集或悬浮模式。其他订阅优先显示 5 小时剩余额度，缺失时使用周额度。DeepSeek 显示 `余额 ÷（余额 + 累计费用）`，不是套餐配额或充值记录，分母为零时显示 `—`。
 - **账户与本机分开：** 侧边栏仅展示账户累计、单日峰值、最长对话、连续天数和每日 Token；本机 SQLite 统计保留在悬浮模式。缺失账户数据不补零，也不用 Token 推算额度。
 - **DeepSeek：** 通过齿轮中的“登录 / 管理 DeepSeek”打开独立的开放平台窗口；登录后读取余额、费用、请求数、API 密钥数量及近 30 个自然日统计。退出登录会清理此窗口的网站数据。网站接口可能变化，读取失败会明确显示未更新状态。
-- **验证范围：** 见 [侧边栏验收记录](docs/SIDEBAR-VALIDATION.md)；侧边栏代码不代表既有 v1.3.1 安装包已包含此功能。
+- **验证范围：** 见 [侧边栏验收记录](docs/SIDEBAR-VALIDATION.md)；侧边栏自 1.4.0 起包含在正式版本中。
 
 ## 界面预览
 
@@ -44,12 +44,12 @@ Rendered from the current components with synthetic `CODEX · TEST` data. No per
 
 Download only from [Codex Monitor Releases](https://github.com/bennick1/codex-monitor/releases). Do not use the upstream project's installers for this fork.
 
-| Platform | v1.3.1 installer | Install |
+| Platform | Installer (choose the matching version on Releases) | Install |
 | --- | --- | --- |
-| macOS | `Codex-Monitor-1.3.1.dmg` | Open the disk image and drag **Codex Monitor.app** to Applications. |
-| Windows | `Codex-Monitor-1.3.1.exe` | Run the installer as your normal user, then use the **Codex Monitor** Start menu entry. |
+| macOS | `Codex-Monitor-<version>-macos.dmg` | Open the disk image and drag **Codex Monitor.app** to Applications. |
+| Windows | `Codex-Monitor-<version>-windows.exe` | Run the installer as your normal user, then use the **Codex Monitor** Start menu entry. |
 
-The v1.3.1 macOS App and DMG are **Unsigned / Not Notarized**; the Windows installer is **Unsigned**. The macOS executable has only a linker ad-hoc signature; strict App bundle signature verification does not pass. macOS may show a Gatekeeper warning and Windows may show an unknown-publisher or SmartScreen warning. The macOS app is not Apple verified, notarized, or signed with an Apple Developer ID. Compare the download with the release's `SHA256SUMS` before installing.
+The current release workflow does not configure Apple Developer ID signing or notarization, or Windows Authenticode signing. Tauri updater signatures verify update payloads separately and do not replace OS platform signing. macOS may show a Gatekeeper warning and Windows may show an unknown-publisher or SmartScreen warning. The macOS app is not Apple verified, notarized, or signed with an Apple Developer ID. Compare the download with the release's `SHA256SUMS` before installing.
 
 For an existing Quota Float installation, quit the old app and preserve its application data before installing. V1 retains the old application identifier to keep settings and token history accessible. After upgrading, verify that the renamed installer and login/startup entry point to Codex Monitor; see the [migration inventory](docs/v1.0.0-name-migration-inventory.md). Do not run both copies together.
 

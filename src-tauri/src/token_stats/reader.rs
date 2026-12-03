@@ -731,7 +731,7 @@ impl Scanner {
             && (cp.offset == size || cp.cursor.partial_tail)
         {
             db.execute(
-                "UPDATE source_files SET availability='present' WHERE id=?1",
+                "UPDATE source_files SET availability='present' WHERE id=?1 AND availability!='present'",
                 [&cp.id],
             )?;
             backfill_models(db, &mut file, &cp, root, cancel, coverage)?;
@@ -878,7 +878,7 @@ impl Scanner {
                     state.coverage.complete = false;
                     state.warning_codes.push(error.0.into());
                     let relative = source_file.strip_prefix(&path).ok().and_then(Path::to_str);
-                    db.execute("UPDATE source_files SET availability='unreadable',verified_at=0 WHERE root=?1 AND relative_path=?2 AND availability!='replaced'", params![root,relative])?;
+                    db.execute("UPDATE source_files SET availability='unreadable',verified_at=0 WHERE root=?1 AND relative_path=?2 AND availability!='replaced' AND (availability!='unreadable' OR verified_at!=0)", params![root,relative])?;
                 }
             }
         }
@@ -898,7 +898,7 @@ impl Scanner {
                 let (id, relative) = row?;
                 if !present.contains(&id) && !discovery.files.contains(&path.join(relative)) {
                     tx.execute(
-                        "UPDATE source_files SET availability='missing' WHERE id=?1",
+                        "UPDATE source_files SET availability='missing' WHERE id=?1 AND availability!='missing'",
                         [id],
                     )?;
                 }

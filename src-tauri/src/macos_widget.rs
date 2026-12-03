@@ -9,21 +9,216 @@ use std::{
 };
 
 use block2::RcBlock;
-use objc2::{available, rc::Retained, runtime::AnyObject, MainThreadMarker};
+use objc2::{
+    available,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
+    MainThreadMarker,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventType,
     NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSWindow,
-    NSWindowCollectionBehavior as Behavior,
+    NSWindowCollectionBehavior as Behavior, NSWindowDidChangeOcclusionStateNotification,
+    NSWindowDidDeminiaturizeNotification, NSWindowDidMiniaturizeNotification,
+    NSWindowOcclusionState, NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidSleepNotification,
+    NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSNotificationName, NSObjectProtocol, NSOperationQueue,
+    NSPoint, NSRect, NSSize,
+};
 use tauri::{Emitter, Manager, WebviewWindow};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags, WindowExt, DEFAULT_FILENAME};
 
 thread_local! {
     static POINTER_MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    static POINTER_MODE: Cell<PointerMonitorMode> = const { Cell::new(PointerMonitorMode::Disabled) };
     static POINTER_INSIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static POINTER_POSITION: Cell<Option<(f64, f64)>> = const { Cell::new(None) };
     static POINTER_MOVEMENT: Cell<u64> = const { Cell::new(0) };
+    static ACTIVITY_OBSERVERS: RefCell<Option<WindowActivityObservers>> = const { RefCell::new(None) };
+    static SYSTEM_AWAKE: Cell<bool> = const { Cell::new(true) };
+    static SCREENS_AWAKE: Cell<bool> = const { Cell::new(true) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerMonitorMode {
+    Disabled,
+    Sidebar,
+    Menubar,
+}
+
+impl PointerMonitorMode {
+    fn mask(self) -> NSEventMask {
+        let clicks =
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        match self {
+            Self::Disabled => NSEventMask::empty(),
+            Self::Sidebar => clicks | NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged,
+            Self::Menubar => clicks,
+        }
+    }
+}
+
+fn pointer_monitor_mode(visible: bool, sidebar: bool, menubar: bool) -> PointerMonitorMode {
+    if !visible {
+        PointerMonitorMode::Disabled
+    } else if sidebar {
+        PointerMonitorMode::Sidebar
+    } else if menubar {
+        PointerMonitorMode::Menubar
+    } else {
+        PointerMonitorMode::Disabled
+    }
+}
+
+struct ActivityObserver {
+    center: Retained<NSNotificationCenter>,
+    token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+impl Drop for ActivityObserver {
+    fn drop(&mut self) {
+        // Each token belongs to this center and is released on the main thread.
+        unsafe { self.center.removeObserver((*self.token).as_ref()) };
+    }
+}
+
+struct WindowActivityObservers {
+    window: usize,
+    _observers: Vec<ActivityObserver>,
+}
+
+#[derive(Clone, Copy)]
+enum ActivityChange {
+    Visibility,
+    SystemAwake(bool),
+    ScreensAwake(bool),
+}
+
+fn native_visible(native: &NSWindow) -> bool {
+    SYSTEM_AWAKE.with(Cell::get)
+        && SCREENS_AWAKE.with(Cell::get)
+        && native.isVisible()
+        && !native.isMiniaturized()
+        && native.isOnActiveSpace()
+        && native
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+}
+
+/// Window-level visibility is required: a status item can keep the application
+/// "visible" even while the widget's WebView is hidden or on another Space.
+pub fn is_visible(window: &WebviewWindow) -> Result<bool, String> {
+    on_main(window, native_visible)
+}
+
+unsafe fn observe_activity(
+    app: &tauri::AppHandle,
+    center: Retained<NSNotificationCenter>,
+    name: &NSNotificationName,
+    native: Option<&NSWindow>,
+    change: ActivityChange,
+) -> ActivityObserver {
+    let handle = app.clone();
+    let callback = RcBlock::new(move |_notification: NonNull<NSNotification>| {
+        match change {
+            ActivityChange::Visibility => {}
+            ActivityChange::SystemAwake(awake) => SYSTEM_AWAKE.with(|value| value.set(awake)),
+            ActivityChange::ScreensAwake(awake) => SCREENS_AWAKE.with(|value| value.set(awake)),
+        }
+        let _ = sync_pointer_monitors(&handle);
+    });
+    // Workspace notifications may originate off-thread. AppKit reads and
+    // monitor changes must run on the main queue, without retaining a raw window.
+    let queue = NSOperationQueue::mainQueue();
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(name),
+            native.map(|window| window.as_ref()),
+            Some(&queue),
+            &callback,
+        )
+    };
+    ActivityObserver { center, token }
+}
+
+fn watch_window_activity(window: &WebviewWindow) -> Result<(), String> {
+    let app = window.app_handle().clone();
+    on_main(window, move |native| {
+        let pointer = native as *const NSWindow as usize;
+        let registered = ACTIVITY_OBSERVERS.with(|observers| {
+            observers
+                .borrow()
+                .as_ref()
+                .is_some_and(|state| state.window == pointer)
+        });
+        if registered {
+            return;
+        }
+        // Do not hold the RefCell borrow while removing/registering observers:
+        // AppKit notifications can re-enter this module during native operations.
+        let previous = ACTIVITY_OBSERVERS.with(|observers| observers.borrow_mut().take());
+        drop(previous);
+        let center = NSNotificationCenter::defaultCenter();
+        let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        let observers = unsafe {
+            let mut observers: Vec<_> = [
+                NSWindowDidChangeOcclusionStateNotification,
+                NSWindowDidMiniaturizeNotification,
+                NSWindowDidDeminiaturizeNotification,
+            ]
+            .into_iter()
+            .map(|name| {
+                observe_activity(
+                    &app,
+                    center.clone(),
+                    name,
+                    Some(native),
+                    ActivityChange::Visibility,
+                )
+            })
+            .collect();
+            for (name, change) in [
+                (
+                    NSWorkspaceActiveSpaceDidChangeNotification,
+                    ActivityChange::Visibility,
+                ),
+                (
+                    NSWorkspaceWillSleepNotification,
+                    ActivityChange::SystemAwake(false),
+                ),
+                (
+                    NSWorkspaceDidWakeNotification,
+                    ActivityChange::SystemAwake(true),
+                ),
+                (
+                    NSWorkspaceScreensDidSleepNotification,
+                    ActivityChange::ScreensAwake(false),
+                ),
+                (
+                    NSWorkspaceScreensDidWakeNotification,
+                    ActivityChange::ScreensAwake(true),
+                ),
+            ] {
+                observers.push(observe_activity(
+                    &app,
+                    workspace_center.clone(),
+                    name,
+                    None,
+                    change,
+                ));
+            }
+            observers
+        };
+        ACTIVITY_OBSERVERS.with(|storage| {
+            *storage.borrow_mut() = Some(WindowActivityObservers {
+                window: pointer,
+                _observers: observers,
+            });
+        });
+    })
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -37,9 +232,20 @@ struct SidebarPointerPosition {
 
 #[derive(Clone, serde::Serialize)]
 struct SidebarPointer {
+    available: bool,
     inside: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     position: Option<SidebarPointerPosition>,
+}
+
+impl SidebarPointer {
+    fn unavailable() -> Self {
+        Self {
+            available: false,
+            inside: false,
+            position: None,
+        }
+    }
 }
 
 fn pointer_in_bounds(point: (f64, f64), origin: (f64, f64), size: (f64, f64)) -> bool {
@@ -72,20 +278,33 @@ fn sidebar_pointer(
     let inside = position
         .as_ref()
         .is_some_and(|point| regions.iter().any(|rect| rect.contains(point.x, point.y)));
-    SidebarPointer { inside, position }
+    SidebarPointer {
+        available: true,
+        inside,
+        position,
+    }
 }
 
 pub fn track_sidebar_pointer(app: &tauri::AppHandle) {
-    if !crate::sidebar::enabled(app) {
-        POINTER_INSIDE.with(|inside| inside.set(None));
-        POINTER_POSITION.with(|position| position.set(None));
-        return;
-    }
     let Some(window) = app.get_webview_window("widget") else {
         return;
     };
     let handle = app.clone();
     let pointer = on_main(&window, move |native| {
+        if !crate::sidebar::enabled(&handle) {
+            POINTER_INSIDE.with(|inside| inside.set(None));
+            POINTER_POSITION.with(|position| position.set(None));
+            return None;
+        }
+        // Layout updates can request tracking even when registration failed.
+        // Without both monitors, keep DOM input available and never re-enable
+        // native click-through or publish a successful native-pointer payload.
+        if POINTER_MODE.with(|mode| mode.get() != PointerMonitorMode::Sidebar) {
+            if native.ignoresMouseEvents() {
+                native.setIgnoresMouseEvents(false);
+            }
+            return None;
+        }
         let point = NSEvent::mouseLocation();
         let frame = native.frame();
         let previous = POINTER_POSITION.with(|value| value.replace(Some((point.x, point.y))));
@@ -95,7 +314,7 @@ pub fn track_sidebar_pointer(app: &tauri::AppHandle) {
             }
             value.get()
         });
-        let position = if native.isVisible() && native.isOnActiveSpace() {
+        let position = if native_visible(native) {
             local_pointer_position(
                 (point.x, point.y),
                 (frame.origin.x, frame.origin.y),
@@ -113,34 +332,57 @@ pub fn track_sidebar_pointer(app: &tauri::AppHandle) {
         if native.ignoresMouseEvents() == pointer.inside {
             native.setIgnoresMouseEvents(!pointer.inside);
         }
-        pointer
-    });
-    if let Ok(pointer) = pointer {
         let previous = POINTER_INSIDE.with(|value| value.replace(Some(pointer.inside)));
         // Only window-local coordinates cross the bridge, never outside positions.
         if pointer.position.is_some() || previous != Some(false) {
-            let _ = window.emit("sidebar-pointer", pointer);
+            Some(pointer)
+        } else {
+            None
         }
+    });
+    if let Ok(Some(pointer)) = pointer {
+        let _ = window.emit("sidebar-pointer", pointer);
     }
 }
 
-fn watch_pointer_events(window: &WebviewWindow) -> Result<(), String> {
-    let app = window.app_handle().clone();
-    on_main(window, move |native| {
+fn configure_pointer_monitors(
+    app: &tauri::AppHandle,
+    native: &NSWindow,
+    mode: PointerMonitorMode,
+) -> bool {
+    if POINTER_MODE.with(|current| current.get() == mode) {
+        return false;
+    }
+    stop_pointer_monitors();
+    if mode == PointerMonitorMode::Disabled {
+        return true;
+    }
+    let mut monitors = Vec::new();
+    let global_app = app.clone();
+    let global = RcBlock::new(move |event: NonNull<NSEvent>| {
+        // AppKit lends the event for this callback only.
+        if matches!(
+            unsafe { event.as_ref() }.r#type(),
+            NSEventType::MouseMoved | NSEventType::LeftMouseDragged
+        ) {
+            track_sidebar_pointer(&global_app);
+        } else if mode == PointerMonitorMode::Sidebar {
+            crate::sidebar::dismiss_menu(&global_app);
+        } else {
+            crate::menubar::dismiss(&global_app);
+        }
+    });
+    if let Some(monitor) =
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mode.mask(), &global)
+    {
+        monitors.push(monitor);
+    }
+    // A menubar panel needs outside-app clicks only. Its existing focus/tray
+    // handling owns local clicks; dismissing on the status item's mouse-down
+    // here would race the explicit tray press/release toggle.
+    if mode == PointerMonitorMode::Sidebar {
         let widget_pointer = native as *const NSWindow as usize;
-        let global_app = app.clone();
-        let global = RcBlock::new(move |event: NonNull<NSEvent>| {
-            // AppKit lends the event for this callback only.
-            if matches!(
-                unsafe { event.as_ref() }.r#type(),
-                NSEventType::MouseMoved | NSEventType::LeftMouseDragged
-            ) {
-                track_sidebar_pointer(&global_app);
-            } else {
-                crate::sidebar::dismiss_menu(&global_app);
-                crate::menubar::dismiss(&global_app);
-            }
-        });
+        let local_app = app.clone();
         let local = RcBlock::new(move |event: NonNull<NSEvent>| {
             // AppKit invokes monitor blocks on the main thread and lends a live event.
             if let Some(main) = MainThreadMarker::new() {
@@ -148,54 +390,102 @@ fn watch_pointer_events(window: &WebviewWindow) -> Result<(), String> {
                     unsafe { event.as_ref() }.r#type(),
                     NSEventType::MouseMoved | NSEventType::LeftMouseDragged
                 ) {
-                    track_sidebar_pointer(&app);
+                    track_sidebar_pointer(&local_app);
                     return event.as_ptr();
                 }
                 let event_window = unsafe { event.as_ref() }.window(main);
                 if event_window
                     .is_some_and(|window| &*window as *const NSWindow as usize != widget_pointer)
                 {
-                    crate::sidebar::dismiss_menu(&app);
+                    crate::sidebar::dismiss_menu(&local_app);
                 }
             }
             event.as_ptr()
         });
-        let mask = NSEventMask::LeftMouseDown
-            | NSEventMask::RightMouseDown
-            | NSEventMask::OtherMouseDown
-            | NSEventMask::MouseMoved
-            | NSEventMask::LeftMouseDragged;
-        POINTER_MONITORS.with(|monitors| {
-            let mut monitors = monitors.borrow_mut();
-            if !monitors.is_empty() {
-                return;
-            }
-            if let Some(monitor) =
-                NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global)
-            {
-                monitors.push(monitor);
-            }
-            // Return the original event unchanged; no input is intercepted or retained.
-            if let Some(monitor) =
-                unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) }
-            {
-                monitors.push(monitor);
-            }
-        });
+        // Return the original event unchanged; no input is intercepted or retained.
+        if let Some(monitor) =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mode.mask(), &local) }
+        {
+            monitors.push(monitor);
+        }
+    }
+    let required = if mode == PointerMonitorMode::Sidebar {
+        2
+    } else {
+        1
+    };
+    if monitors.len() != required {
+        // AppKit may fail either registration. Discard partial registrations
+        // and retain Disabled so a later visibility/focus/layout event retries.
+        remove_pointer_monitors(monitors);
+        if mode == PointerMonitorMode::Sidebar {
+            native.setIgnoresMouseEvents(false);
+            let _ = app.emit_to("widget", "sidebar-pointer", SidebarPointer::unavailable());
+        }
+        return false;
+    }
+    POINTER_MONITORS.with(|storage| *storage.borrow_mut() = monitors);
+    POINTER_MODE.with(|current| current.set(mode));
+    true
+}
+
+/// Call after show/hide and after committing a display-mode change. Native
+/// visibility notifications also take this path; identical modes do no work.
+pub fn sync_pointer_monitors(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("widget") else {
+        return Ok(());
+    };
+    let handle = app.clone();
+    on_main(&window, move |native| {
+        let visible = native_visible(native);
+        let mode = pointer_monitor_mode(
+            visible,
+            crate::sidebar::enabled(&handle),
+            crate::menubar::enabled(&handle),
+        );
+        let changed = configure_pointer_monitors(&handle, native, mode);
+        // Reconcile click-through immediately when a sidebar becomes visible,
+        // even if the pointer was stationary while the window was obscured.
+        if changed && mode == PointerMonitorMode::Sidebar {
+            track_sidebar_pointer(&handle);
+        }
+        crate::window_activity::publish(&handle, visible);
     })
 }
 
 pub fn stop_pointer_monitors() {
+    debug_assert!(MainThreadMarker::new().is_some());
+    POINTER_MODE.with(|mode| mode.set(PointerMonitorMode::Disabled));
     POINTER_INSIDE.with(|inside| inside.set(None));
     POINTER_POSITION.with(|position| position.set(None));
-    POINTER_MONITORS.with(|monitors| {
-        for monitor in monitors.borrow_mut().drain(..) {
-            // Each token was returned by AppKit's monitor registration above.
-            unsafe {
-                NSEvent::removeMonitor(&monitor);
-            }
+    let monitors = POINTER_MONITORS.with(|storage| std::mem::take(&mut *storage.borrow_mut()));
+    remove_pointer_monitors(monitors);
+}
+
+fn remove_pointer_monitors(monitors: Vec<Retained<AnyObject>>) {
+    for monitor in monitors {
+        // Each token was returned by AppKit's monitor registration above.
+        unsafe {
+            NSEvent::removeMonitor(&monitor);
         }
-    });
+    }
+}
+
+/// Remove native callbacks before the event loop exits. Teardown never borrows
+/// the observer/monitor storage while calling back into AppKit.
+pub fn cleanup(app: &tauri::AppHandle) -> Result<(), String> {
+    let clear = || {
+        let observers = ACTIVITY_OBSERVERS.with(|storage| storage.borrow_mut().take());
+        drop(observers);
+        stop_pointer_monitors();
+    };
+    if MainThreadMarker::new().is_some() {
+        clear();
+        Ok(())
+    } else {
+        app.run_on_main_thread(clear)
+            .map_err(|error| error.to_string())
+    }
 }
 
 // The plugin's VISIBLE restore calls show() + set_focus(). Restore geometry
@@ -333,10 +623,11 @@ pub fn initialize(
         native.setHidesOnDeactivate(false);
     })?;
     set_always_on_top(window, always_on_top)?;
-    watch_pointer_events(window)?;
+    watch_window_activity(window)?;
     if visible && allow_visible {
         show(window)?;
     }
+    sync_pointer_monitors(window.app_handle())?;
     Ok(())
 }
 
@@ -573,6 +864,41 @@ pub fn save_visibility(app: &tauri::AppHandle) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hidden_and_floating_windows_do_not_install_pointer_monitors() {
+        for (sidebar, menubar) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(
+                pointer_monitor_mode(false, sidebar, menubar),
+                PointerMonitorMode::Disabled
+            );
+        }
+        assert_eq!(
+            pointer_monitor_mode(true, false, false),
+            PointerMonitorMode::Disabled
+        );
+        assert_eq!(
+            pointer_monitor_mode(true, true, false),
+            PointerMonitorMode::Sidebar
+        );
+        assert_eq!(
+            pointer_monitor_mode(true, false, true),
+            PointerMonitorMode::Menubar
+        );
+    }
+
+    #[test]
+    fn menubar_click_dismiss_does_not_subscribe_to_pointer_motion() {
+        let movement = NSEventMask::MouseMoved | NSEventMask::LeftMouseDragged;
+        let clicks =
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        assert!(PointerMonitorMode::Disabled.mask().is_empty());
+        assert_eq!(PointerMonitorMode::Menubar.mask(), clicks);
+        assert!(!PointerMonitorMode::Menubar.mask().intersects(movement));
+        assert!(PointerMonitorMode::Sidebar
+            .mask()
+            .contains(movement | clicks));
+    }
+
     fn rect(x: f64, y: f64, width: f64, height: f64) -> NSRect {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     }
@@ -679,11 +1005,20 @@ mod tests {
         assert!(position.is_none());
         assert_eq!(
             serde_json::to_value(SidebarPointer {
+                available: true,
                 inside: false,
                 position
             })
             .unwrap(),
-            serde_json::json!({"inside": false})
+            serde_json::json!({"available": true, "inside": false})
+        );
+    }
+
+    #[test]
+    fn failed_pointer_registration_signals_dom_fallback_without_coordinates() {
+        assert_eq!(
+            serde_json::to_value(SidebarPointer::unavailable()).unwrap(),
+            serde_json::json!({"available": false, "inside": false})
         );
     }
 

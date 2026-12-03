@@ -553,6 +553,7 @@ fn run_command(app: &AppHandle, id: &str) -> Result<(), String> {
                         .map_err(|_| "tray unavailable")?;
                 }
                 window.hide().map_err(|_| "widget unavailable")?;
+                crate::window_activity::sync(app);
                 #[cfg(target_os = "macos")]
                 crate::macos_widget::save_visibility(app);
             } else {

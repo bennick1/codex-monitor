@@ -74,6 +74,66 @@ fn fast_request_metadata_fills_a_turn_without_initial_settings() {
 }
 
 #[test]
+fn fast_request_projection_only_writes_new_evidence_or_changed_results() {
+    use super::super::fast_requests::{project, Cursor};
+    let mut h = Harness::new();
+    rollout(&h, None);
+    h.scan();
+    // Match Scanner's canonical source path: SQLite NOFOLLOW rejects aliased
+    // parent directories, including macOS temporary paths under /var.
+    let (root_path, root) = h.source.resolve().unwrap();
+    let db = diagnostics(&h);
+    add(
+        &db,
+        THREAD,
+        &diagnostic(THREAD, TURN, json!({"service_tier":"priority"})),
+    );
+    let changes = |db: &Connection| {
+        db.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let cancel = AtomicBool::new(false);
+    let cursor = Cursor::default();
+    let batch = cursor.read(&root_path, &cancel).unwrap().unwrap();
+    let accounting = accounting_dump(&h.db);
+    let before = changes(&h.db);
+    project(&h.db, &root, Some(&batch)).unwrap();
+    assert_eq!(changes(&h.db) - before, 2); // New evidence and its first projection.
+    assert_eq!(fast_rows(&mut h), vec![json!(true)]);
+    let before = changes(&h.db);
+    project(&h.db, &root, Some(&batch)).unwrap();
+    project(&h.db, &root, None).unwrap();
+    assert_eq!(changes(&h.db), before);
+
+    // A contradictory request must still persist and make the result Unknown.
+    add(
+        &db,
+        THREAD,
+        &diagnostic(THREAD, TURN, json!({"service_tier":"default"})),
+    );
+    let batch = cursor.read(&root_path, &cancel).unwrap().unwrap();
+    let before = changes(&h.db);
+    project(&h.db, &root, Some(&batch)).unwrap();
+    assert_eq!(changes(&h.db) - before, 2); // Evidence gains a flag; conflict is set.
+    assert_eq!(fast_rows(&mut h), vec![Value::Null]);
+    let before = changes(&h.db);
+    project(&h.db, &root, Some(&batch)).unwrap();
+    assert_eq!(changes(&h.db), before);
+
+    // Legacy repairs may clear projection fields; persisted conflicts reapply.
+    h.db.execute("UPDATE model_turns SET fast_mode=NULL,fast_conflict=0", [])
+        .unwrap();
+    let before = changes(&h.db);
+    project(&h.db, &root, None).unwrap();
+    assert_eq!(changes(&h.db) - before, 1);
+    assert_eq!(fast_rows(&mut h), vec![Value::Null]);
+    let before = changes(&h.db);
+    project(&h.db, &root, None).unwrap();
+    assert_eq!(changes(&h.db), before);
+    assert_eq!(accounting_dump(&h.db), accounting);
+}
+
+#[test]
 fn fast_request_metadata_exact_tiers_and_feature_flags_are_distinct() {
     for (tags, expected) in [
         (json!({"service_tier":"priority"}), json!(true)),

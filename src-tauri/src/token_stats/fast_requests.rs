@@ -334,16 +334,20 @@ impl Cursor {
 
 pub fn project(db: &Connection, root: &str, batch: Option<&Batch>) -> Result<()> {
     if let Some(batch) = batch {
-        let mut insert = db.prepare("INSERT INTO fast_request_evidence(root,thread,turn,flags) VALUES(?1,?2,?3,?4) ON CONFLICT(root,thread,turn) DO UPDATE SET flags=fast_request_evidence.flags | excluded.flags")?;
+        let mut insert = db.prepare("INSERT INTO fast_request_evidence(root,thread,turn,flags) VALUES(?1,?2,?3,?4) ON CONFLICT(root,thread,turn) DO UPDATE SET flags=fast_request_evidence.flags | excluded.flags WHERE fast_request_evidence.flags!=(fast_request_evidence.flags | excluded.flags)")?;
         for e in &batch.evidence {
             insert.execute(params![root, e.thread, e.turn, e.flags])?;
         }
     }
     // Reapply after legacy metadata repairs too. Request evidence survives log
     // rotation/restarts; contrary settings or requests remain Unknown on replay.
+    // Skip already-projected rows instead of rewriting every historical match
+    // on each scan. IS NOT also compares nullable fast_mode values correctly.
     db.execute("UPDATE model_turns AS m SET
         fast_conflict=MAX(fast_conflict,CASE WHEN e.flags=3 OR (m.fast_mode IS NOT NULL AND m.fast_mode != (e.flags=2)) THEN 1 ELSE 0 END),
         fast_mode=COALESCE(m.fast_mode,CASE WHEN e.flags!=3 THEN e.flags=2 END)
-        FROM fast_request_evidence AS e WHERE m.root=?1 AND e.root=m.root AND e.thread=m.thread AND e.turn=m.turn", [root])?;
+        FROM fast_request_evidence AS e WHERE m.root=?1 AND e.root=m.root AND e.thread=m.thread AND e.turn=m.turn
+        AND (m.fast_conflict IS NOT MAX(m.fast_conflict,CASE WHEN e.flags=3 OR (m.fast_mode IS NOT NULL AND m.fast_mode != (e.flags=2)) THEN 1 ELSE 0 END)
+             OR m.fast_mode IS NOT COALESCE(m.fast_mode,CASE WHEN e.flags!=3 THEN e.flags=2 END))", [root])?;
     Ok(())
 }

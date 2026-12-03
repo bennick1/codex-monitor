@@ -51,19 +51,16 @@ pub fn set_menu_open(app: &AppHandle, open: bool) {
 }
 
 pub fn menu_is_open(app: &AppHandle) -> bool {
-    if app
+    let open = app
         .try_state::<MenubarState>()
-        .is_some_and(|s| s.menu_open.load(Ordering::Acquire))
-    {
-        return true;
-    }
+        .is_some_and(|s| s.menu_open.load(Ordering::Acquire));
     #[cfg(target_os = "macos")]
     {
-        crate::macos_widget::menu_is_tracking(app)
+        open || crate::macos_widget::menu_is_tracking(app)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        open
     }
 }
 
@@ -353,6 +350,7 @@ pub fn show(app: &AppHandle) -> Result<(), String> {
     let was_visible = window.is_visible().unwrap_or(false);
     window.show().map_err(|_| "panel unavailable")?;
     window.set_focus().map_err(|_| "panel focus unavailable")?;
+    crate::window_activity::sync(app);
     if !was_visible {
         let _ = window.emit("menubar-opened", ());
     }
@@ -408,6 +406,7 @@ pub fn hide_menubar_panel(app: AppHandle) -> Result<(), String> {
             .get_webview_window("widget")
             .ok_or("widget unavailable")?;
         window.hide().map_err(|_| "could not close panel")?;
+        crate::window_activity::sync(&app);
         if !window.is_visible().unwrap_or(true) {
             debug_note("panel hidden");
         }

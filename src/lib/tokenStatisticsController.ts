@@ -108,6 +108,7 @@ export class TokenStatisticsController {
   }
 
   private schedule() {
+    if (!this.expanded) return;
     this.pending = true;
     if (this.eventTimer !== undefined || this.inFlight) return;
     this.eventTimer = setTimeout(() => {
@@ -117,6 +118,7 @@ export class TokenStatisticsController {
   }
 
   private request() {
+    if (!this.expanded) return;
     this.pending = true;
     if (!this.publish || !this.registered || this.inFlight) return;
     clearTimeout(this.eventTimer);
